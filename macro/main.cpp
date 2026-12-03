@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -17,7 +18,7 @@ enum {
     ID_BTN_GRAVAR, ID_BTN_REPETIR, ID_BTN_LIMPAR,
     ID_LBL_STATUS, ID_LBL_AMOSTRAS, ID_LBL_DICA,
     ID_EDT_INTERVALO, ID_EDT_REPETICOES,
-    ID_CHK_CLIQUES, ID_CHK_TOPO, ID_CHK_RELATIVO,
+    ID_CHK_CLIQUES, ID_CHK_TECLADO, ID_CHK_TOPO, ID_CHK_RELATIVO,
     ID_LST_MACROS, ID_BTN_CARREGAR, ID_BTN_EXCLUIR, ID_BTN_PASTA,
     ID_EDT_NOME, ID_BTN_SALVAR, ID_LBL_MSG
 };
@@ -27,11 +28,20 @@ const int NUM_PAGINAS = 4;
 
 // ---------- Dados ----------
 struct Amostra {
-    int x, y;
+    int x, y;          // posição do cursor na tela
+    int dx, dy;        // movimento bruto do mouse desde a amostra anterior (Raw Input)
     bool esquerdo, direito;
 };
 
+// Evento de teclado: a tecla "vk" foi apertada/solta no momento da amostra "indice"
+struct EventoTecla {
+    int indice;
+    int vk;
+    bool pressionada;
+};
+
 std::vector<Amostra> gravacao;
+std::vector<EventoTecla> eventosTeclas;
 CRITICAL_SECTION cs;
 
 std::atomic<bool> gravando(false);
@@ -39,7 +49,10 @@ std::atomic<bool> repetindo(false);
 std::atomic<int> g_intervalo(10);
 std::atomic<int> g_repeticoes(0);
 std::atomic<bool> g_cliques(true);
+std::atomic<bool> g_teclado(true);
 std::atomic<bool> g_relativo(false);
+std::atomic<int> g_rawDx(0); // movimento bruto acumulado (preenchido pelo WM_INPUT)
+std::atomic<int> g_rawDy(0);
 int g_intervaloGravado = 10; // intervalo usado na última gravação (é o que vai no arquivo)
 
 HANDLE hGravar = NULL;
@@ -95,6 +108,52 @@ void atualizarCliques(bool esq, bool dir, bool& esqAnt, bool& dirAnt) {
     }
 }
 
+// Envia uma tecla usando scancode (o que os jogos costumam aceitar)
+void enviarTecla(int vk, bool pressionada) {
+    UINT scan = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC_EX);
+
+    INPUT in = {};
+    in.type = INPUT_KEYBOARD;
+    if (scan != 0 && (scan & 0xFF00) != 0xE100) {
+        in.ki.wScan = (WORD)(scan & 0xFF);
+        in.ki.dwFlags = KEYEVENTF_SCANCODE;
+        if ((scan & 0xFF00) == 0xE000) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    else {
+        in.ki.wVk = (WORD)vk;
+    }
+    if (!pressionada) in.ki.dwFlags |= KEYEVENTF_KEYUP;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+// Solta todas as teclas que ficaram pressionadas
+void soltarTeclas(bool(&mantidas)[256]) {
+    for (int vk = 0; vk < 256; vk++) {
+        if (mantidas[vk]) {
+            enviarTecla(vk, false);
+            mantidas[vk] = false;
+        }
+    }
+}
+
+// Teclas que nunca são gravadas
+bool teclaIgnorada(int vk) {
+    switch (vk) {
+    case VK_SHIFT:      // versões genéricas: gravamos só as esquerda/direita
+    case VK_CONTROL:
+    case VK_MENU:
+    case VK_LWIN:       // evita abrir o menu Iniciar no meio da macro
+    case VK_RWIN:
+    case VK_SLEEP:
+    case VK_F8:         // atalhos do próprio app
+    case VK_F9:
+    case VK_PROCESSKEY:
+    case VK_PACKET:
+        return true;
+    }
+    return false;
+}
+
 // ---------- Utilidades ----------
 void esperar(HANDLE& h) {
     if (h) {
@@ -123,6 +182,14 @@ size_t tamanhoGravacao() {
     return n;
 }
 
+std::wstring textoContagem() {
+    EnterCriticalSection(&cs);
+    size_t a = gravacao.size();
+    size_t t = eventosTeclas.size();
+    LeaveCriticalSection(&cs);
+    return L"Amostras: " + std::to_wstring(a) + L"  •  Teclas: " + std::to_wstring(t);
+}
+
 void atualizarBotoes() {
     SetDlgItemTextW(g_hwnd, ID_BTN_GRAVAR,
         gravando ? L"■  Parar gravação (F8)" : L"●  Gravar (F8)");
@@ -136,6 +203,7 @@ void lerConfiguracoes() {
     g_intervalo = intervalo;
     g_repeticoes = (int)GetDlgItemInt(g_hwnd, ID_EDT_REPETICOES, NULL, FALSE);
     g_cliques = (IsDlgButtonChecked(g_hwnd, ID_CHK_CLIQUES) == BST_CHECKED);
+    g_teclado = (IsDlgButtonChecked(g_hwnd, ID_CHK_TECLADO) == BST_CHECKED);
     g_relativo = (IsDlgButtonChecked(g_hwnd, ID_CHK_RELATIVO) == BST_CHECKED);
 }
 
@@ -148,6 +216,20 @@ DWORD WINAPI threadGravar(LPVOID) {
     }
     if (!gravando) return 0;
 
+    bool teclado = g_teclado;
+    bool estadoAnt[256] = {};
+    if (teclado) {
+        // estado inicial: teclas já pressionadas agora não contam como "novas"
+        for (int vk = 8; vk < 255; vk++) {
+            if (!teclaIgnorada(vk))
+                estadoAnt[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
+    }
+
+    // descarta o movimento bruto acumulado durante a contagem regressiva
+    g_rawDx = 0;
+    g_rawDy = 0;
+
     PostMessageW(g_hwnd, WM_ATUALIZAR, 2, 0);
 
     while (gravando) {
@@ -157,15 +239,39 @@ DWORD WINAPI threadGravar(LPVOID) {
         Amostra a;
         a.x = p.x;
         a.y = p.y;
+        a.dx = g_rawDx.exchange(0); // movimento bruto desde a amostra anterior
+        a.dy = g_rawDy.exchange(0);
         a.esquerdo = g_cliques && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         a.direito = g_cliques && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 
+        // detecta teclas apertadas/soltas desde a última amostra
+        std::vector<EventoTecla> novos;
+        if (teclado) {
+            for (int vk = 8; vk < 255; vk++) {
+                if (teclaIgnorada(vk)) continue;
+                bool atual = (GetAsyncKeyState(vk) & 0x8000) != 0;
+                if (atual != estadoAnt[vk]) {
+                    estadoAnt[vk] = atual;
+                    EventoTecla e;
+                    e.indice = 0;
+                    e.vk = vk;
+                    e.pressionada = atual;
+                    novos.push_back(e);
+                }
+            }
+        }
+
         EnterCriticalSection(&cs);
+        int idx = (int)gravacao.size();
+        for (EventoTecla& e : novos) {
+            e.indice = idx;
+            eventosTeclas.push_back(e);
+        }
         gravacao.push_back(a);
         size_t n = gravacao.size();
         LeaveCriticalSection(&cs);
 
-        if (n % 20 == 0) PostMessageW(g_hwnd, WM_ATUALIZAR, 3, (LPARAM)n);
+        if (n % 20 == 0 || !novos.empty()) PostMessageW(g_hwnd, WM_ATUALIZAR, 3, 0);
         Sleep(g_intervalo);
     }
     return 0;
@@ -173,39 +279,61 @@ DWORD WINAPI threadGravar(LPVOID) {
 
 DWORD WINAPI threadRepetir(LPVOID) {
     std::vector<Amostra> copia;
+    std::vector<EventoTecla> teclas;
     EnterCriticalSection(&cs);
     copia = gravacao;
+    teclas = eventosTeclas;
     LeaveCriticalSection(&cs);
 
     bool esq = false, dir = false;
+    bool mantidas[256] = {};
     int ciclo = 0;
     int total = g_repeticoes;
     bool relativo = g_relativo;
 
     while (repetindo && (total == 0 || ciclo < total)) {
-        bool primeiro = true;
-        int px = 0, py = 0;
+        size_t j = 0; // próximo evento de teclado a enviar
 
-        for (const Amostra& a : copia) {
+        for (size_t i = 0; i < copia.size(); i++) {
             if (!repetindo) break;
+            const Amostra& a = copia[i];
 
-            if (relativo && !primeiro)
-                moverRelativo(a.x - px, a.y - py);
-            else
+            // teclas desta amostra
+            while (j < teclas.size() && teclas[j].indice <= (int)i) {
+                enviarTecla(teclas[j].vk, teclas[j].pressionada);
+                mantidas[teclas[j].vk & 0xFF] = teclas[j].pressionada;
+                j++;
+            }
+
+            if (i == 0) {
+                // primeira amostra: posiciona o cursor no ponto de partida
                 moverAbsoluto(a.x, a.y);
+            }
+            else {
+                const Amostra& ant = copia[i - 1];
+                bool temDelta = (a.dx != 0 || a.dy != 0);
+                // cursor parado na tela mas mouse se mexendo = o jogo travou o cursor (ex.: câmera)
+                bool capturado = temDelta && a.x == ant.x && a.y == ant.y;
 
-            primeiro = false;
-            px = a.x;
-            py = a.y;
+                if (relativo || capturado) {
+                    if (temDelta) moverRelativo(a.dx, a.dy);
+                }
+                else {
+                    moverAbsoluto(a.x, a.y);
+                }
+            }
 
             atualizarCliques(a.esquerdo, a.direito, esq, dir);
             Sleep(g_intervalo);
         }
+
+        soltarTeclas(mantidas); // não deixa tecla presa entre um ciclo e outro
         ciclo++;
         PostMessageW(g_hwnd, WM_ATUALIZAR, 4, ciclo);
     }
 
     atualizarCliques(false, false, esq, dir); // solta botões presos
+    soltarTeclas(mantidas);
     repetindo = false;
     PostMessageW(g_hwnd, WM_ATUALIZAR, 5, 0);
     return 0;
@@ -217,10 +345,13 @@ void pararGravacao() {
     gravando = false;
     esperar(hGravar);
 
-    // remove cliques do final (o clique no botão de parar)
     EnterCriticalSection(&cs);
+    // remove cliques do final (o clique no botão de parar)
     while (!gravacao.empty() && (gravacao.back().esquerdo || gravacao.back().direito))
         gravacao.pop_back();
+    // descarta eventos de teclado que ficaram além do fim da gravação
+    while (!eventosTeclas.empty() && eventosTeclas.back().indice >= (int)gravacao.size())
+        eventosTeclas.pop_back();
     LeaveCriticalSection(&cs);
 }
 
@@ -234,7 +365,7 @@ void alternarGravacao() {
     if (gravando) {
         pararGravacao();
         setStatus(L"Parado");
-        setAmostras(L"Amostras gravadas: " + std::to_wstring(tamanhoGravacao()));
+        setAmostras(textoContagem());
     }
     else {
         pararRepeticao();
@@ -242,8 +373,9 @@ void alternarGravacao() {
         g_intervaloGravado = g_intervalo;
         EnterCriticalSection(&cs);
         gravacao.clear();
+        eventosTeclas.clear();
         LeaveCriticalSection(&cs);
-        setAmostras(L"Amostras gravadas: 0");
+        setAmostras(textoContagem());
         gravando = true;
         hGravar = CreateThread(NULL, 0, threadGravar, NULL, 0, NULL);
     }
@@ -258,7 +390,7 @@ void alternarRepeticao() {
     else {
         if (gravando) {
             pararGravacao();
-            setAmostras(L"Amostras gravadas: " + std::to_wstring(tamanhoGravacao()));
+            setAmostras(textoContagem());
         }
         if (tamanhoGravacao() == 0) {
             setStatus(L"Nada gravado ainda");
@@ -278,9 +410,17 @@ void alternarRepeticao() {
 std::wstring pastaMacros() {
     wchar_t perfil[MAX_PATH] = {};
     GetEnvironmentVariableW(L"USERPROFILE", perfil, MAX_PATH);
-    std::wstring pasta = std::wstring(perfil) + L"\\Documents\\MacroMouse";
-    CreateDirectoryW(pasta.c_str(), NULL);
-    return pasta;
+    std::wstring base = std::wstring(perfil) + L"\\Documents\\";
+    std::wstring nova = base + L"Mimic";
+    std::wstring antiga = base + L"MacroMouse";
+
+    // migra a pasta antiga (nome anterior do app), se existir
+    if (GetFileAttributesW(nova.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(antiga.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        MoveFileW(antiga.c_str(), nova.c_str());
+    }
+    CreateDirectoryW(nova.c_str(), NULL);
+    return nova;
 }
 
 std::wstring caminhoMacro(const std::wstring& nome) {
@@ -347,7 +487,7 @@ void salvarMacro() {
     std::wstring caminho = caminhoMacro(nome);
     if (GetFileAttributesW(caminho.c_str()) != INVALID_FILE_ATTRIBUTES) {
         std::wstring pergunta = L"Já existe uma macro chamada \"" + nome + L"\". Substituir?";
-        if (MessageBoxW(g_hwnd, pergunta.c_str(), L"Macro de Mouse", MB_YESNO | MB_ICONQUESTION) != IDYES)
+        if (MessageBoxW(g_hwnd, pergunta.c_str(), L"Mimic", MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
     }
 
@@ -357,10 +497,12 @@ void salvarMacro() {
         return;
     }
 
-    fprintf(f, "MACRO1 %d\n", g_intervaloGravado);
     EnterCriticalSection(&cs);
+    fprintf(f, "MACRO3 %d %d %d\n", g_intervaloGravado, (int)gravacao.size(), (int)eventosTeclas.size());
     for (const Amostra& a : gravacao)
-        fprintf(f, "%d %d %d %d\n", a.x, a.y, a.esquerdo ? 1 : 0, a.direito ? 1 : 0);
+        fprintf(f, "%d %d %d %d %d %d\n", a.x, a.y, a.esquerdo ? 1 : 0, a.direito ? 1 : 0, a.dx, a.dy);
+    for (const EventoTecla& e : eventosTeclas)
+        fprintf(f, "%d %d %d\n", e.indice, e.vk, e.pressionada ? 1 : 0);
     LeaveCriticalSection(&cs);
     fclose(f);
 
@@ -387,22 +529,75 @@ void carregarMacro() {
         return;
     }
 
+    char tag[16] = {};
     int intervalo = 10;
-    if (fscanf(f, "MACRO1 %d", &intervalo) != 1) {
+    if (fscanf(f, "%15s %d", tag, &intervalo) != 2) {
+        fclose(f);
+        mensagem(L"Arquivo de macro inválido.");
+        return;
+    }
+    bool v1 = (strcmp(tag, "MACRO1") == 0); // só mouse (posição)
+    bool v2 = (strcmp(tag, "MACRO2") == 0); // mouse + teclado
+    bool v3 = (strcmp(tag, "MACRO3") == 0); // mouse + teclado + movimento bruto
+    if (!v1 && !v2 && !v3) {
+        fclose(f);
+        mensagem(L"Arquivo de macro inválido.");
+        return;
+    }
+
+    int nAm = 0, nTe = 0;
+    if ((v2 || v3) && fscanf(f, "%d %d", &nAm, &nTe) != 2) {
         fclose(f);
         mensagem(L"Arquivo de macro inválido.");
         return;
     }
 
     std::vector<Amostra> nova;
-    int x, y, e, d;
-    while (fscanf(f, "%d %d %d %d", &x, &y, &e, &d) == 4) {
-        Amostra a;
-        a.x = x;
-        a.y = y;
-        a.esquerdo = (e != 0);
-        a.direito = (d != 0);
-        nova.push_back(a);
+    std::vector<EventoTecla> teclas;
+    int x, y, e, d, dx, dy;
+
+    if (v1) {
+        while (fscanf(f, "%d %d %d %d", &x, &y, &e, &d) == 4) {
+            Amostra a;
+            a.x = x;
+            a.y = y;
+            a.dx = 0;
+            a.dy = 0;
+            a.esquerdo = (e != 0);
+            a.direito = (d != 0);
+            nova.push_back(a);
+        }
+    }
+    else {
+        for (int i = 0; i < nAm; i++) {
+            dx = 0;
+            dy = 0;
+            if (v3) {
+                if (fscanf(f, "%d %d %d %d %d %d", &x, &y, &e, &d, &dx, &dy) != 6) break;
+            }
+            else {
+                if (fscanf(f, "%d %d %d %d", &x, &y, &e, &d) != 4) break;
+            }
+            Amostra a;
+            a.x = x;
+            a.y = y;
+            a.dx = dx;
+            a.dy = dy;
+            a.esquerdo = (e != 0);
+            a.direito = (d != 0);
+            nova.push_back(a);
+        }
+        for (int i = 0; i < nTe; i++) {
+            int idx, vk, p;
+            if (fscanf(f, "%d %d %d", &idx, &vk, &p) != 3) break;
+            if (idx >= 0 && idx < (int)nova.size() && vk >= 8 && vk < 255) {
+                EventoTecla ev;
+                ev.indice = idx;
+                ev.vk = vk;
+                ev.pressionada = (p != 0);
+                teclas.push_back(ev);
+            }
+        }
     }
     fclose(f);
 
@@ -410,17 +605,27 @@ void carregarMacro() {
         mensagem(L"A macro está vazia.");
         return;
     }
+
+    // macros antigas não têm movimento bruto: usa a diferença entre posições
+    if (!v3) {
+        for (size_t i = 1; i < nova.size(); i++) {
+            nova[i].dx = nova[i].x - nova[i - 1].x;
+            nova[i].dy = nova[i].y - nova[i - 1].y;
+        }
+    }
+
     if (intervalo < 1) intervalo = 1;
 
     EnterCriticalSection(&cs);
     gravacao = nova;
+    eventosTeclas = teclas;
     LeaveCriticalSection(&cs);
 
     g_intervaloGravado = intervalo;
     SetDlgItemInt(g_hwnd, ID_EDT_INTERVALO, intervalo, FALSE);
     SetDlgItemTextW(g_hwnd, ID_EDT_NOME, nome.c_str());
 
-    setAmostras(L"Amostras gravadas: " + std::to_wstring(nova.size()));
+    setAmostras(textoContagem());
     setStatus(L"Macro carregada: " + nome);
     mensagem(L"Macro carregada: " + nome);
 
@@ -436,7 +641,7 @@ void excluirMacro() {
         return;
     }
     std::wstring pergunta = L"Excluir a macro \"" + nome + L"\"?";
-    if (MessageBoxW(g_hwnd, pergunta.c_str(), L"Macro de Mouse", MB_YESNO | MB_ICONWARNING) != IDYES)
+    if (MessageBoxW(g_hwnd, pergunta.c_str(), L"Mimic", MB_YESNO | MB_ICONWARNING) != IDYES)
         return;
 
     DeleteFileW(caminhoMacro(nome).c_str());
@@ -491,7 +696,7 @@ void criarInterface() {
 
     // ----- Aba 0: Gravar -----
     criar(0, L"STATIC", L"Parado", WS_VISIBLE | SS_CENTER, 0, 30, 55, 360, 36, ID_LBL_STATUS);
-    criar(0, L"STATIC", L"Amostras gravadas: 0", WS_VISIBLE | SS_CENTER, 0, 30, 100, 360, 20, ID_LBL_AMOSTRAS);
+    criar(0, L"STATIC", L"Amostras: 0  •  Teclas: 0", WS_VISIBLE | SS_CENTER, 0, 30, 100, 360, 20, ID_LBL_AMOSTRAS);
     criar(0, L"BUTTON", L"●  Gravar (F8)", WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 30, 140, 175, 44, ID_BTN_GRAVAR);
     criar(0, L"BUTTON", L"▶  Repetir (F9)", WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 215, 140, 175, 44, ID_BTN_REPETIR);
     criar(0, L"BUTTON", L"Limpar gravação", WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 30, 196, 175, 30, ID_BTN_LIMPAR);
@@ -515,18 +720,21 @@ void criarInterface() {
     criar(2, L"EDIT", L"10", WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_CLIENTEDGE, 260, 64, 80, 24, ID_EDT_INTERVALO);
     criar(2, L"STATIC", L"Repetições (0 = infinito):", SS_LEFT, 0, 30, 103, 220, 20, 0);
     criar(2, L"EDIT", L"0", WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_CLIENTEDGE, 260, 99, 80, 24, ID_EDT_REPETICOES);
-    criar(2, L"BUTTON", L"Gravar cliques do mouse", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 145, 340, 22, ID_CHK_CLIQUES);
-    criar(2, L"BUTTON", L"Manter janela sempre no topo", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 175, 340, 22, ID_CHK_TOPO);
-    criar(2, L"BUTTON", L"Modo relativo (jogos que ignoram posição absoluta)", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 205, 360, 22, ID_CHK_RELATIVO);
+    criar(2, L"BUTTON", L"Gravar cliques do mouse", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 140, 340, 22, ID_CHK_CLIQUES);
+    criar(2, L"BUTTON", L"Gravar teclado", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 168, 340, 22, ID_CHK_TECLADO);
+    criar(2, L"BUTTON", L"Manter janela sempre no topo", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 196, 340, 22, ID_CHK_TOPO);
+    criar(2, L"BUTTON", L"Modo relativo (forçar movimento bruto, câmeras 3D)", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 224, 360, 22, ID_CHK_RELATIVO);
     CheckDlgButton(g_hwnd, ID_CHK_CLIQUES, BST_CHECKED);
+    CheckDlgButton(g_hwnd, ID_CHK_TECLADO, BST_CHECKED);
 
     // ----- Aba 3: Sobre -----
     criar(3, L"STATIC",
-        L"Macro de Mouse\n\n"
-        L"Grava o movimento e os cliques do mouse e repete em loop até você parar.\n\n"
+        L"Mimic\n\n"
+        L"Grava o movimento do mouse, os cliques e as teclas do teclado e repete em loop até você parar.\n\n"
         L"F8  →  iniciar/parar gravação\n"
-        L"F9  →  iniciar/parar repetição\n\n"
-        L"As macros salvas ficam em Documentos\\MacroMouse.\n\n"
+        L"F9  →  iniciar/parar repetição\n"
+        L"(F8, F9 e a tecla Windows não entram na gravação)\n\n"
+        L"As macros salvas ficam em Documentos\\Mimic.\n\n"
         L"Dica: se o jogo estiver como administrador, abra este programa como administrador também.",
         SS_LEFT, 0, 30, 60, 360, 220, 0);
 
@@ -539,13 +747,35 @@ void criarInterface() {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
         g_hwnd = hwnd;
         InitializeCriticalSection(&cs);
         RegisterHotKey(hwnd, 1, 0, VK_F8);
         RegisterHotKey(hwnd, 2, 0, VK_F9);
         criarInterface();
+
+        // Raw Input do mouse: recebe o movimento bruto mesmo com outra janela em foco
+        RAWINPUTDEVICE rid = {};
+        rid.usUsagePage = 0x01; // desktop genérico
+        rid.usUsage = 0x02;     // mouse
+        rid.dwFlags = RIDEV_INPUTSINK;
+        rid.hwndTarget = hwnd;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
         return 0;
+    }
+
+    case WM_INPUT:
+        if (gravando) {
+            RAWINPUT ri;
+            UINT tam = sizeof(ri);
+            UINT lido = GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &ri, &tam, sizeof(RAWINPUTHEADER));
+            if (lido != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE &&
+                !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+                g_rawDx += ri.data.mouse.lLastX;
+                g_rawDy += ri.data.mouse.lLastY;
+            }
+        }
+        break; // segue para o DefWindowProc (necessário no WM_INPUT)
 
     case WM_NOTIFY: {
         NMHDR* nm = (NMHDR*)lParam;
@@ -562,8 +792,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!gravando && !repetindo) {
                 EnterCriticalSection(&cs);
                 gravacao.clear();
+                eventosTeclas.clear();
                 LeaveCriticalSection(&cs);
-                setAmostras(L"Amostras gravadas: 0");
+                setAmostras(textoContagem());
                 setStatus(L"Parado");
             }
             break;
@@ -597,7 +828,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (wParam) {
         case 1: setStatus(L"Começando em " + std::to_wstring((int)lParam) + L"..."); break;
         case 2: setStatus(L"● Gravando"); break;
-        case 3: setAmostras(L"Amostras gravadas: " + std::to_wstring((long long)lParam)); break;
+        case 3: setAmostras(textoContagem()); break;
         case 4: if (repetindo) setStatus(L"▶ Repetindo (ciclo " + std::to_wstring((int)lParam) + L")"); break;
         case 5:
             esperar(hRepetir);
@@ -617,9 +848,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
     }
 
-    case WM_DESTROY:
+    case WM_DESTROY: {
         pararGravacao();
         pararRepeticao();
+
+        RAWINPUTDEVICE rid = {};
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = NULL;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
         UnregisterHotKey(hwnd, 1);
         UnregisterHotKey(hwnd, 2);
         DeleteCriticalSection(&cs);
@@ -627,6 +866,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         DeleteObject(g_fonteStatus);
         PostQuitMessage(0);
         return 0;
+    }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -638,7 +878,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
     WNDCLASSW wc = {};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
-    wc.lpszClassName = L"MacroMouseApp";
+    wc.lpszClassName = L"MimicApp";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
@@ -647,7 +887,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
     RECT r = { 0, 0, 420, 320 };
     AdjustWindowRect(&r, estilo, FALSE);
 
-    HWND hwnd = CreateWindowW(L"MacroMouseApp", L"Macro de Mouse", estilo,
+    HWND hwnd = CreateWindowW(L"MimicApp", L"Mimic", estilo,
         CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
         NULL, NULL, hInst, NULL);
     ShowWindow(hwnd, nShow);
