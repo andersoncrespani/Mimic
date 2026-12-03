@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="macro/macro.vcxproj" Id="d7088bd5-b4d3-40da-9b08-1a8867c61b8d" />
+</Solution>
