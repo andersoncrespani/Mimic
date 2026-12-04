@@ -30,10 +30,7 @@
     </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
-    <Image Include="icon1.ico">
-      <Filter>Arquivos de Recurso</Filter>
-    </Image>
-    <Image Include="C:\Users\Anderson\Downloads\logo mimic2.ico">
+    <Image Include="C:\Users\Anderson\Downloads\Mimic.ico">
       <Filter>Arquivos de Recurso</Filter>
     </Image>
   </ItemGroup>
