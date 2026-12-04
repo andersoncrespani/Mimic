@@ -29,4 +29,12 @@
       <Filter>Arquivos de Recurso</Filter>
     </ResourceCompile>
   </ItemGroup>
+  <ItemGroup>
+    <Image Include="icon1.ico">
+      <Filter>Arquivos de Recurso</Filter>
+    </Image>
+    <Image Include="C:\Users\Anderson\Downloads\logo mimic2.ico">
+      <Filter>Arquivos de Recurso</Filter>
+    </Image>
+  </ItemGroup>
 </Project>

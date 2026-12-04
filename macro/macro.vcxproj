@@ -148,6 +148,10 @@
   <ItemGroup>
     <ResourceCompile Include="Mimic.rc" />
   </ItemGroup>
+  <ItemGroup>
+    <Image Include="C:\Users\Anderson\Downloads\logo mimic2.ico" />
+    <Image Include="icon1.ico" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
