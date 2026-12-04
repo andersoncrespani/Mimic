@@ -93,4 +93,4 @@ Use com responsabilidade. Verifique as regras do jogo ou programa antes de usar 
 
 ## Licença
 
-Defina aqui a licença do projeto (por exemplo, MIT) e adicione o arquivo `LICENSE` na raiz do repositório.
+Distribuído sob a licença MIT. Veja o arquivo [LICENSE](LICENSE) para mais detalhes.
