@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -12,6 +13,11 @@
 #pragma comment(lib, "comctl32.lib")
 // Ativa o visual moderno dos controles (abas, botões) no Visual Studio
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+// Flag do timer de alta resolução (Windows 10 1803+); define caso o SDK não traga
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 // ---------- IDs ----------
 enum {
@@ -27,6 +33,12 @@ enum {
 const UINT WM_ATUALIZAR = WM_APP + 1;
 const int NUM_PAGINAS = 4;
 
+// Limites das configurações
+const UINT INTERVALO_MIN_MS = 5;
+const UINT INTERVALO_MAX_MS = 1000;
+const UINT REPETICOES_MAX = 1000000;
+const int MAX_ITENS_ARQUIVO = 20000000;
+
 // ---------- Dados ----------
 struct Amostra {
     int x, y;          // posição do cursor na tela
@@ -34,11 +46,20 @@ struct Amostra {
     bool esquerdo, direito;
 };
 
-// Evento de teclado: a tecla "vk" foi apertada/solta no momento da amostra "indice"
+// Evento de teclado: a tecla foi apertada/solta no momento da amostra "indice"
 struct EventoTecla {
     int indice;
-    int vk;
+    int vk;            // código virtual (informativo e plano B)
+    int scan;          // scancode da tecla física (0 = desconhecido)
+    bool ext;          // tecla estendida (setas, Ctrl/Alt direitos, etc.)
     bool pressionada;
+};
+
+// Tecla mantida pressionada durante a repetição (para soltar corretamente)
+struct TeclaMantida {
+    bool ativa;
+    int scan;
+    bool ext;
 };
 
 std::vector<Amostra> gravacao;
@@ -58,12 +79,76 @@ int g_intervaloGravado = 10; // intervalo usado na última gravação (é o que 
 
 HANDLE hGravar = NULL;
 HANDLE hRepetir = NULL;
+HANDLE g_evParar = NULL;     // evento que acorda as threads para parar na hora
 
 HWND g_hwnd = NULL;
 HWND g_tab = NULL;
 std::vector<HWND> paginas[NUM_PAGINAS];
 HFONT g_fonte = NULL;
 HFONT g_fonteStatus = NULL;
+
+// ---------- Relógio de precisão ----------
+// Agenda cada passo em horário absoluto (início + n * intervalo), então o atraso
+// de um passo não se acumula nos seguintes. Usa timer de alta resolução e,
+// nos últimos microssegundos, espera ativa.
+struct Relogio {
+    HANDLE timer;
+    LONGLONG freq;
+    LONGLONG proximo;
+
+    Relogio() : timer(NULL), freq(1), proximo(0) {
+        LARGE_INTEGER f, t;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t);
+        freq = f.QuadPart;
+        proximo = t.QuadPart;
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+    }
+    ~Relogio() {
+        if (timer) CloseHandle(timer);
+    }
+    Relogio(const Relogio&) = delete;
+    Relogio& operator=(const Relogio&) = delete;
+
+    // Espera até o próximo passo. Retorna false se pediram para parar.
+    bool aguardar(int ms) {
+        LONGLONG passo = freq * ms / 1000;
+        proximo += passo;
+
+        for (;;) {
+            LARGE_INTEGER agora;
+            QueryPerformanceCounter(&agora);
+            LONGLONG falta = proximo - agora.QuadPart;
+
+            if (falta <= 0) {
+                // se atrasou muito (PC travou), não tenta compensar em rajada
+                if (-falta > passo * 4) proximo = agora.QuadPart;
+                return true;
+            }
+
+            if (falta > freq / 5000) { // mais de 0,2 ms: dorme
+                if (timer) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -(falta * 10000000LL / freq); // 100 ns, relativo
+                    SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                    HANDLE hs[2] = { timer, g_evParar };
+                    if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+                        return false;
+                }
+                else {
+                    DWORD espera = (DWORD)(falta * 1000 / freq);
+                    if (espera < 1) espera = 1;
+                    if (WaitForSingleObject(g_evParar, espera) == WAIT_OBJECT_0)
+                        return false;
+                }
+            }
+            else {
+                YieldProcessor(); // últimos microssegundos: espera ativa
+            }
+        }
+    }
+};
 
 // ---------- Entrada simulada (SendInput) ----------
 void enviarBotao(DWORD flag) {
@@ -109,16 +194,36 @@ void atualizarCliques(bool esq, bool dir, bool& esqAnt, bool& dirAnt) {
     }
 }
 
-// Envia uma tecla usando scancode (o que os jogos costumam aceitar)
-void enviarTecla(int vk, bool pressionada) {
-    UINT scan = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC_EX);
+// ---------- Teclado: layout e scancodes ----------
+// Layout de teclado da janela que está em foco (é ele que gera os códigos virtuais)
+HKL layoutDaJanelaAtiva() {
+    HWND fg = GetForegroundWindow();
+    DWORD tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    HKL h = GetKeyboardLayout(tid); // tid 0 = thread atual
+    return h ? h : GetKeyboardLayout(0);
+}
 
+// Converte código virtual em scancode da tecla física, usando o layout informado
+void vkParaScan(int vk, HKL hkl, int& scan, bool& ext) {
+    UINT s = MapVirtualKeyExW((UINT)vk, MAPVK_VK_TO_VSC_EX, hkl);
+    if (s != 0 && (s & 0xFF00) != 0xE100) { // E1 (Pause) fica sem scancode: usa o vk
+        scan = (int)(s & 0xFF);
+        ext = ((s & 0xFF00) == 0xE000);
+    }
+    else {
+        scan = 0;
+        ext = false;
+    }
+}
+
+// Envia a tecla física (scancode), que é o que os jogos costumam ler
+void enviarTecla(int vk, int scan, bool ext, bool pressionada) {
     INPUT in = {};
     in.type = INPUT_KEYBOARD;
-    if (scan != 0 && (scan & 0xFF00) != 0xE100) {
-        in.ki.wScan = (WORD)(scan & 0xFF);
+    if (scan != 0) {
+        in.ki.wScan = (WORD)scan;
         in.ki.dwFlags = KEYEVENTF_SCANCODE;
-        if ((scan & 0xFF00) == 0xE000) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        if (ext) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
     else {
         in.ki.wVk = (WORD)vk;
@@ -128,11 +233,11 @@ void enviarTecla(int vk, bool pressionada) {
 }
 
 // Solta todas as teclas que ficaram pressionadas
-void soltarTeclas(bool(&mantidas)[256]) {
+void soltarTeclas(TeclaMantida(&mantidas)[256]) {
     for (int vk = 0; vk < 256; vk++) {
-        if (mantidas[vk]) {
-            enviarTecla(vk, false);
-            mantidas[vk] = false;
+        if (mantidas[vk].ativa) {
+            enviarTecla(vk, mantidas[vk].scan, mantidas[vk].ext, false);
+            mantidas[vk].ativa = false;
         }
     }
 }
@@ -199,31 +304,70 @@ void atualizarBotoes() {
 }
 
 void lerConfiguracoes() {
-    int intervalo = (int)GetDlgItemInt(g_hwnd, ID_EDT_INTERVALO, NULL, FALSE);
-    if (intervalo < 1) intervalo = 1;
-    g_intervalo = intervalo;
-    g_repeticoes = (int)GetDlgItemInt(g_hwnd, ID_EDT_REPETICOES, NULL, FALSE);
+    UINT intervalo = GetDlgItemInt(g_hwnd, ID_EDT_INTERVALO, NULL, FALSE);
+    if (intervalo < INTERVALO_MIN_MS) intervalo = INTERVALO_MIN_MS;
+    if (intervalo > INTERVALO_MAX_MS) intervalo = INTERVALO_MAX_MS;
+    SetDlgItemInt(g_hwnd, ID_EDT_INTERVALO, intervalo, FALSE); // mostra o valor realmente usado
+    g_intervalo = (int)intervalo;
+
+    UINT repeticoes = GetDlgItemInt(g_hwnd, ID_EDT_REPETICOES, NULL, FALSE);
+    if (repeticoes > REPETICOES_MAX) repeticoes = REPETICOES_MAX;
+    SetDlgItemInt(g_hwnd, ID_EDT_REPETICOES, repeticoes, FALSE);
+    g_repeticoes = (int)repeticoes;
+
     g_cliques = (IsDlgButtonChecked(g_hwnd, ID_CHK_CLIQUES) == BST_CHECKED);
     g_teclado = (IsDlgButtonChecked(g_hwnd, ID_CHK_TECLADO) == BST_CHECKED);
     g_relativo = (IsDlgButtonChecked(g_hwnd, ID_CHK_RELATIVO) == BST_CHECKED);
 }
 
+// Raw Input do mouse: só fica ligado enquanto grava
+void registrarRawInput(bool ligar) {
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x01; // desktop genérico
+    rid.usUsage = 0x02;     // mouse
+    rid.dwFlags = ligar ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    rid.hwndTarget = ligar ? g_hwnd : NULL;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+}
+
+// Evita que o Windows limite o Mimic quando está minimizado (economia de energia)
+void desativarLimiteDeEnergia() {
+    PROCESS_POWER_THROTTLING_STATE st = {};
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    st.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+    st.StateMask = 0; // 0 = não limitar
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+}
+
 // ---------- Threads ----------
 DWORD WINAPI threadGravar(LPVOID) {
-    // contagem regressiva de 3 segundos
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    // contagem regressiva de 3 segundos (pode ser interrompida)
     for (int i = 0; i < 30 && gravando; i++) {
         if (i % 10 == 0) PostMessageW(g_hwnd, WM_ATUALIZAR, 1, 3 - i / 10);
-        Sleep(100);
+        if (WaitForSingleObject(g_evParar, 100) == WAIT_OBJECT_0) break;
     }
     if (!gravando) return 0;
 
-    bool teclado = g_teclado;
+    const int intervalo = g_intervalo;
+    const bool teclado = g_teclado;
+    const bool cliques = g_cliques;
+
+    // lista das teclas monitoradas (calculada uma vez só)
+    std::vector<int> monitoradas;
     bool estadoAnt[256] = {};
+    int scanAtivo[256] = {};   // scancode usado quando a tecla foi apertada
+    bool extAtivo[256] = {};
     if (teclado) {
-        // estado inicial: teclas já pressionadas agora não contam como "novas"
         for (int vk = 8; vk < 255; vk++) {
-            if (!teclaIgnorada(vk))
-                estadoAnt[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (teclaIgnorada(vk)) continue;
+            monitoradas.push_back(vk);
+            // estado inicial: teclas já pressionadas agora não contam como "novas"
+            estadoAnt[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
         }
     }
 
@@ -232,6 +376,10 @@ DWORD WINAPI threadGravar(LPVOID) {
     g_rawDy = 0;
 
     PostMessageW(g_hwnd, WM_ATUALIZAR, 2, 0);
+
+    std::vector<EventoTecla> novos;
+    novos.reserve(8);
+    Relogio relogio;
 
     while (gravando) {
         POINT p;
@@ -242,22 +390,34 @@ DWORD WINAPI threadGravar(LPVOID) {
         a.y = p.y;
         a.dx = g_rawDx.exchange(0); // movimento bruto desde a amostra anterior
         a.dy = g_rawDy.exchange(0);
-        a.esquerdo = g_cliques && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        a.direito = g_cliques && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        a.esquerdo = cliques && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        a.direito = cliques && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 
         // detecta teclas apertadas/soltas desde a última amostra
-        std::vector<EventoTecla> novos;
-        if (teclado) {
-            for (int vk = 8; vk < 255; vk++) {
-                if (teclaIgnorada(vk)) continue;
-                bool atual = (GetAsyncKeyState(vk) & 0x8000) != 0;
-                if (atual != estadoAnt[vk]) {
-                    estadoAnt[vk] = atual;
-                    EventoTecla e;
-                    e.indice = 0;
-                    e.vk = vk;
-                    e.pressionada = atual;
-                    novos.push_back(e);
+        novos.clear();
+        HKL hkl = NULL; // layout da janela em foco, calculado só se houver mudança
+        for (int vk : monitoradas) {
+            bool atual = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (atual != estadoAnt[vk]) {
+                estadoAnt[vk] = atual;
+
+                // aperto: descobre o scancode físico; soltura: reaproveita o do aperto
+                if (atual || scanAtivo[vk] == 0) {
+                    if (!hkl) hkl = layoutDaJanelaAtiva();
+                    vkParaScan(vk, hkl, scanAtivo[vk], extAtivo[vk]);
+                }
+
+                EventoTecla e;
+                e.indice = 0;
+                e.vk = vk;
+                e.scan = scanAtivo[vk];
+                e.ext = extAtivo[vk];
+                e.pressionada = atual;
+                novos.push_back(e);
+
+                if (!atual) {
+                    scanAtivo[vk] = 0;
+                    extAtivo[vk] = false;
                 }
             }
         }
@@ -273,12 +433,15 @@ DWORD WINAPI threadGravar(LPVOID) {
         LeaveCriticalSection(&cs);
 
         if (n % 20 == 0 || !novos.empty()) PostMessageW(g_hwnd, WM_ATUALIZAR, 3, 0);
-        Sleep(g_intervalo);
+
+        if (!relogio.aguardar(intervalo)) break;
     }
     return 0;
 }
 
 DWORD WINAPI threadRepetir(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
     std::vector<Amostra> copia;
     std::vector<EventoTecla> teclas;
     EnterCriticalSection(&cs);
@@ -286,11 +449,15 @@ DWORD WINAPI threadRepetir(LPVOID) {
     teclas = eventosTeclas;
     LeaveCriticalSection(&cs);
 
+    const int intervalo = g_intervalo;
+    const int total = g_repeticoes;
+    const bool relativo = g_relativo;
+
     bool esq = false, dir = false;
-    bool mantidas[256] = {};
+    TeclaMantida mantidas[256] = {};
     int ciclo = 0;
-    int total = g_repeticoes;
-    bool relativo = g_relativo;
+
+    Relogio relogio;
 
     while (repetindo && (total == 0 || ciclo < total)) {
         size_t j = 0; // próximo evento de teclado a enviar
@@ -301,8 +468,12 @@ DWORD WINAPI threadRepetir(LPVOID) {
 
             // teclas desta amostra
             while (j < teclas.size() && teclas[j].indice <= (int)i) {
-                enviarTecla(teclas[j].vk, teclas[j].pressionada);
-                mantidas[teclas[j].vk & 0xFF] = teclas[j].pressionada;
+                const EventoTecla& t = teclas[j];
+                enviarTecla(t.vk, t.scan, t.ext, t.pressionada);
+                TeclaMantida& m = mantidas[t.vk & 0xFF];
+                m.ativa = t.pressionada;
+                m.scan = t.scan;
+                m.ext = t.ext;
                 j++;
             }
 
@@ -313,8 +484,9 @@ DWORD WINAPI threadRepetir(LPVOID) {
             else {
                 const Amostra& ant = copia[i - 1];
                 bool temDelta = (a.dx != 0 || a.dy != 0);
-                // cursor parado na tela mas mouse se mexendo = o jogo travou o cursor (ex.: câmera)
-                bool capturado = temDelta && a.x == ant.x && a.y == ant.y;
+                // cursor (quase) parado na tela mas mouse se mexendo = o jogo travou o cursor (ex.: câmera)
+                bool capturado = temDelta &&
+                    std::abs(a.x - ant.x) <= 1 && std::abs(a.y - ant.y) <= 1;
 
                 if (relativo || capturado) {
                     if (temDelta) moverRelativo(a.dx, a.dy);
@@ -325,10 +497,13 @@ DWORD WINAPI threadRepetir(LPVOID) {
             }
 
             atualizarCliques(a.esquerdo, a.direito, esq, dir);
-            Sleep(g_intervalo);
+
+            if (!relogio.aguardar(intervalo)) break;
         }
 
         soltarTeclas(mantidas); // não deixa tecla presa entre um ciclo e outro
+        if (!repetindo) break;
+
         ciclo++;
         PostMessageW(g_hwnd, WM_ATUALIZAR, 4, ciclo);
     }
@@ -344,7 +519,10 @@ DWORD WINAPI threadRepetir(LPVOID) {
 void pararGravacao() {
     if (!gravando && !hGravar) return;
     gravando = false;
+    SetEvent(g_evParar);   // acorda a thread na hora
     esperar(hGravar);
+    ResetEvent(g_evParar);
+    registrarRawInput(false);
 
     EnterCriticalSection(&cs);
     // remove cliques do final (o clique no botão de parar)
@@ -359,7 +537,9 @@ void pararGravacao() {
 void pararRepeticao() {
     if (!repetindo && !hRepetir) return;
     repetindo = false;
+    SetEvent(g_evParar);   // acorda a thread na hora
     esperar(hRepetir);
+    ResetEvent(g_evParar);
 }
 
 void alternarGravacao() {
@@ -377,6 +557,7 @@ void alternarGravacao() {
         eventosTeclas.clear();
         LeaveCriticalSection(&cs);
         setAmostras(textoContagem());
+        registrarRawInput(true);
         gravando = true;
         hGravar = CreateThread(NULL, 0, threadGravar, NULL, 0, NULL);
     }
@@ -499,11 +680,11 @@ void salvarMacro() {
     }
 
     EnterCriticalSection(&cs);
-    fprintf(f, "MACRO3 %d %d %d\n", g_intervaloGravado, (int)gravacao.size(), (int)eventosTeclas.size());
+    fprintf(f, "MACRO4 %d %d %d\n", g_intervaloGravado, (int)gravacao.size(), (int)eventosTeclas.size());
     for (const Amostra& a : gravacao)
         fprintf(f, "%d %d %d %d %d %d\n", a.x, a.y, a.esquerdo ? 1 : 0, a.direito ? 1 : 0, a.dx, a.dy);
     for (const EventoTecla& e : eventosTeclas)
-        fprintf(f, "%d %d %d\n", e.indice, e.vk, e.pressionada ? 1 : 0);
+        fprintf(f, "%d %d %d %d %d\n", e.indice, e.vk, e.scan, e.ext ? 1 : 0, e.pressionada ? 1 : 0);
     LeaveCriticalSection(&cs);
     fclose(f);
 
@@ -540,21 +721,28 @@ void carregarMacro() {
     bool v1 = (strcmp(tag, "MACRO1") == 0); // só mouse (posição)
     bool v2 = (strcmp(tag, "MACRO2") == 0); // mouse + teclado
     bool v3 = (strcmp(tag, "MACRO3") == 0); // mouse + teclado + movimento bruto
-    if (!v1 && !v2 && !v3) {
+    bool v4 = (strcmp(tag, "MACRO4") == 0); // + scancode das teclas
+    if (!v1 && !v2 && !v3 && !v4) {
         fclose(f);
         mensagem(L"Arquivo de macro inválido.");
         return;
     }
+    bool temRaw = (v3 || v4);
 
     int nAm = 0, nTe = 0;
-    if ((v2 || v3) && fscanf(f, "%d %d", &nAm, &nTe) != 2) {
-        fclose(f);
-        mensagem(L"Arquivo de macro inválido.");
-        return;
+    if (!v1) {
+        if (fscanf(f, "%d %d", &nAm, &nTe) != 2 ||
+            nAm < 0 || nAm > MAX_ITENS_ARQUIVO || nTe < 0 || nTe > MAX_ITENS_ARQUIVO) {
+            fclose(f);
+            mensagem(L"Arquivo de macro inválido.");
+            return;
+        }
     }
 
     std::vector<Amostra> nova;
     std::vector<EventoTecla> teclas;
+    nova.reserve(nAm);
+    teclas.reserve(nTe);
     int x, y, e, d, dx, dy;
 
     if (v1) {
@@ -573,7 +761,7 @@ void carregarMacro() {
         for (int i = 0; i < nAm; i++) {
             dx = 0;
             dy = 0;
-            if (v3) {
+            if (temRaw) {
                 if (fscanf(f, "%d %d %d %d %d %d", &x, &y, &e, &d, &dx, &dy) != 6) break;
             }
             else {
@@ -588,16 +776,32 @@ void carregarMacro() {
             a.direito = (d != 0);
             nova.push_back(a);
         }
+
+        HKL hklLocal = GetKeyboardLayout(0); // usado só nos formatos antigos
         for (int i = 0; i < nTe; i++) {
-            int idx, vk, p;
-            if (fscanf(f, "%d %d %d", &idx, &vk, &p) != 3) break;
-            if (idx >= 0 && idx < (int)nova.size() && vk >= 8 && vk < 255) {
-                EventoTecla ev;
-                ev.indice = idx;
-                ev.vk = vk;
-                ev.pressionada = (p != 0);
-                teclas.push_back(ev);
+            EventoTecla ev;
+            int idx, vk, p, sc = 0, ex = 0;
+            if (v4) {
+                if (fscanf(f, "%d %d %d %d %d", &idx, &vk, &sc, &ex, &p) != 5) break;
             }
+            else {
+                if (fscanf(f, "%d %d %d", &idx, &vk, &p) != 3) break;
+            }
+            if (idx < 0 || idx >= (int)nova.size() || vk < 8 || vk >= 255) continue;
+
+            ev.indice = idx;
+            ev.vk = vk;
+            ev.pressionada = (p != 0);
+            if (v4) {
+                if (sc < 0 || sc > 255) sc = 0;
+                ev.scan = sc;
+                ev.ext = (ex != 0);
+            }
+            else {
+                // macros antigas não têm scancode: usa o layout deste PC
+                vkParaScan(vk, hklLocal, ev.scan, ev.ext);
+            }
+            teclas.push_back(ev);
         }
     }
     fclose(f);
@@ -608,7 +812,7 @@ void carregarMacro() {
     }
 
     // macros antigas não têm movimento bruto: usa a diferença entre posições
-    if (!v3) {
+    if (!temRaw) {
         for (size_t i = 1; i < nova.size(); i++) {
             nova[i].dx = nova[i].x - nova[i - 1].x;
             nova[i].dy = nova[i].y - nova[i - 1].y;
@@ -725,6 +929,8 @@ void criarInterface() {
     criar(2, L"BUTTON", L"Gravar teclado", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 168, 340, 22, ID_CHK_TECLADO);
     criar(2, L"BUTTON", L"Manter janela sempre no topo", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 196, 340, 22, ID_CHK_TOPO);
     criar(2, L"BUTTON", L"Modo relativo (forçar movimento bruto, câmeras 3D)", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 30, 224, 360, 22, ID_CHK_RELATIVO);
+    SendDlgItemMessageW(g_hwnd, ID_EDT_INTERVALO, EM_LIMITTEXT, 4, 0);
+    SendDlgItemMessageW(g_hwnd, ID_EDT_REPETICOES, EM_LIMITTEXT, 7, 0);
     CheckDlgButton(g_hwnd, ID_CHK_CLIQUES, BST_CHECKED);
     CheckDlgButton(g_hwnd, ID_CHK_TECLADO, BST_CHECKED);
 
@@ -751,17 +957,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CREATE: {
         g_hwnd = hwnd;
         InitializeCriticalSection(&cs);
-        RegisterHotKey(hwnd, 1, 0, VK_F8);
-        RegisterHotKey(hwnd, 2, 0, VK_F9);
+        g_evParar = CreateEventW(NULL, TRUE, FALSE, NULL); // manual-reset
+
+        // MOD_NOREPEAT: segurar a tecla não dispara o atalho várias vezes
+        bool okF8 = RegisterHotKey(hwnd, 1, MOD_NOREPEAT, VK_F8) != 0;
+        bool okF9 = RegisterHotKey(hwnd, 2, MOD_NOREPEAT, VK_F9) != 0;
+
         criarInterface();
 
-        // Raw Input do mouse: recebe o movimento bruto mesmo com outra janela em foco
-        RAWINPUTDEVICE rid = {};
-        rid.usUsagePage = 0x01; // desktop genérico
-        rid.usUsage = 0x02;     // mouse
-        rid.dwFlags = RIDEV_INPUTSINK;
-        rid.hwndTarget = hwnd;
-        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        if (!okF8 || !okF9)
+            setStatus(L"⚠ F8/F9 em uso por outro programa");
         return 0;
     }
 
@@ -832,9 +1037,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case 3: setAmostras(textoContagem()); break;
         case 4: if (repetindo) setStatus(L"▶ Repetindo (ciclo " + std::to_wstring((int)lParam) + L")"); break;
         case 5:
-            esperar(hRepetir);
-            setStatus(L"Parado");
-            atualizarBotoes();
+            // ignora mensagem atrasada de uma repetição antiga se já há outra rodando
+            if (!repetindo) {
+                esperar(hRepetir);
+                setStatus(L"Parado");
+                atualizarBotoes();
+            }
             break;
         }
         return 0;
@@ -850,18 +1058,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DESTROY: {
-        pararGravacao();
+        pararGravacao();   // também desliga o Raw Input
         pararRepeticao();
-
-        RAWINPUTDEVICE rid = {};
-        rid.usUsagePage = 0x01;
-        rid.usUsage = 0x02;
-        rid.dwFlags = RIDEV_REMOVE;
-        rid.hwndTarget = NULL;
-        RegisterRawInputDevices(&rid, 1, sizeof(rid));
 
         UnregisterHotKey(hwnd, 1);
         UnregisterHotKey(hwnd, 2);
+        if (g_evParar) CloseHandle(g_evParar);
         DeleteCriticalSection(&cs);
         DeleteObject(g_fonte);
         DeleteObject(g_fonteStatus);
@@ -873,6 +1075,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int nShow) {
+    // Só uma cópia do Mimic por vez (senão as duas disputam os atalhos F8/F9)
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"MimicApp_InstanciaUnica");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND outra = FindWindowW(L"MimicApp", NULL);
+        if (outra) {
+            ShowWindow(outra, SW_RESTORE);
+            SetForegroundWindow(outra);
+        }
+        if (hMutex) CloseHandle(hMutex);
+        return 0;
+    }
+
+    desativarLimiteDeEnergia();
+
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_TAB_CLASSES };
     InitCommonControlsEx(&icc);
 
@@ -907,5 +1123,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
             DispatchMessageW(&m);
         }
     }
+
+    if (hMutex) CloseHandle(hMutex);
     return 0;
 }
